@@ -160,17 +160,27 @@ def describe(streak):
     return '%s/%s%s' % (streak.get('completed'), streak.get('total'),
                         '(今日已完成)' if is_done(streak) else '')
 
-def reward_day(now=None):
-    """当前奖励日(美西日期 YYYY-MM-DD)。微软 Rewards 的"每天"以美西 0 点切日。
+def reward_day(now=None, country=None):
+    """当前奖励日(YYYY-MM-DD), 供"同一奖励日不重复上报"的去重键使用。
 
-    2026-11-11 实测: 美西 00:20 时 /earn 的 dailyset 已从 3/3 回到 0/3, 说明日界按美西。
-    用于"同一天不要重复上报 Edge 30 分钟"的去重键。
+    2026-11-11 实测(美区号): 美西 00:20 时 /earn 的 dailyset 已从 3/3 回到 0/3。
+
+    **市场不同, 切日时刻不同** —— 2026-12-02 实测 SG 市场账号(gkerswang):
+    16:41 新加坡时间时, 03:0x 完成的 bing/dailyset/bingapp 仍 today_done=True,
+    说明这一天的日界不是美西 0 点(16:00 SG), 而是本地 0 点(+08)。
+    去重键按美西日期算会出错, 且方向危险: 傍晚补跑写入美西 D, 次日 02:53 的定时
+    (美西仍是 D) 会被判"今天已报"而整轮跳过 —— 直接丢掉一天的分。
+    所以 country 非 US 时按 +08 本地日算。
     """
+    tz = 'America/Los_Angeles'
+    c = (country or '').strip().upper()
+    if c and c != 'US':
+        tz = 'Asia/Singapore'      # 本项目非美股市场的账号都在 +08 区
     try:
         from datetime import datetime
         from zoneinfo import ZoneInfo
-        return datetime.now(ZoneInfo('America/Los_Angeles')).strftime('%Y-%m-%d')
+        return datetime.now(ZoneInfo(tz)).strftime('%Y-%m-%d')
     except Exception:
-        # 无 tzdata 时退化为固定 UTC-8 (PST); DST 期间会有 1 小时误差, 只影响日界附近
+        offset = 8 if tz.endswith('Singapore') else -8
         import time as _t
-        return _t.strftime('%Y-%m-%d', _t.gmtime(_t.time() - 8 * 3600))
+        return _t.strftime('%Y-%m-%d', _t.gmtime(_t.time() + offset * 3600))

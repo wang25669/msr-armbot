@@ -138,6 +138,10 @@ def release_runner_lock(lock_path):
             pass
 
 
+# 运行期间由后台线程/其它进程写进 state.json 的键: 结束落盘时只认磁盘值, 不接受开跑快照
+_RUNTIME_STATE_KEYS = ('edge_last_report_day',)
+
+
 def _save_state_merged(config, name, st):
     """落 `state.json` 前必须重新读盘再 merge, **不能**用开跑时的快照整体覆写。
 
@@ -145,13 +149,53 @@ def _save_state_merged(config, name, st):
     `edge_last_report_day`; 主流程结束时用开局快照整体覆写, 把这个标记清掉了
     (6 个账号里 5 个丢失)。后果是同一奖励日再重跑会重复上报 6 次心跳 ——
     正是该标记要防的事。凡"运行中可能有别的线程/进程写 state"的场景, 一律走这里。
+
+    2026-12-02 复查: 合并顺序仍是反的 —— `st` 就是开跑快照, 本身带着**旧的**
+    `edge_last_report_day`, `fresh.update(st)` 又把它盖回磁盘, 于是该键实测 6 个账号
+    全部停在 2026-11-11, 去重从未生效。修正: 运行时由别的线程写的键先从 `st` 里摘掉,
+    只认磁盘上的新值。
     """
     fresh = config.load_json(config.pfile(name, 'state.json'), {}) or {}
     if not isinstance(fresh, dict):
         fresh = {}
-    fresh.update(st or {})
+    st_clean = {k: v for k, v in (st or {}).items() if k not in _RUNTIME_STATE_KEYS}
+    fresh.update(st_clean)
     config.save_json(config.pfile(name, 'state.json'), fresh)
     return fresh
+
+
+def audit_bad_phases(results):
+    """阶段10 的"要不要回补"判定: 结果串 -> 未完成阶段列表。
+
+    判定只认结构化/计数信号, 不认文案:
+      · `失败/未完成/未满额/部分完成` 开头, 或含 `未出现/待完成/待做/未complete`
+      · `complete=False`  —— Edge 心跳发完但服务端没记账(2026-12-02 事故: 6 次上报 0 分)
+      · search 的 `x/y` 未满
+      · visual 的 `未完成/未下发/定位失败/取图失败` —— "现在读不到卡"不等于"今天没有任务"
+    """
+    bad = []
+    for r in results:
+        ph, _, val = r.partition(':')
+        is_bad = False
+        if val.startswith('失败') or val.startswith('未完成') or val.startswith('未满额') or val.startswith('部分完成'):
+            is_bad = True
+        elif '未complete' in val or '未出现' in val or '待完成' in val or '待做' in val:
+            is_bad = True
+        elif 'complete=False' in val:
+            is_bad = True
+        elif ph in ('search', 'pcsearch') and ('/' in val):
+            m = re.search(r'(\d+)\s*/\s*(\d+)', val)
+            if m and int(m.group(1)) < int(m.group(2)):
+                is_bad = True
+        elif ph in ('visual', 'visualsearch') and any(
+                x in val for x in ('未完成', '未下发', '定位失败', '取图失败')):
+            is_bad = True
+        elif ph == 'claim' and ('结算中' in val or '待存入' in val):
+            is_bad = True
+
+        if is_bad:
+            bad.append(ph)
+    return bad
 
 
 def cmd_run(args):
@@ -728,26 +772,8 @@ def run_one(name, args, config, planner, probe, api, executor, notify=None, sett
         results = ['%s:%s' % (w['phase'], results_map.get(w['phase'], '未执行')) for w in plan_full]
 
         # 阶段 10 · 容错核查与智能回补修复 (repair)
-        # 深度达标审计：全方位核查未满额(如 9/15, 25/50)、未完成、部分完成或残留未做卡片
-        bad = []
-        for r in results:
-            ph, _, val = r.partition(':')
-            is_bad = False
-            if val.startswith('失败') or val.startswith('未完成') or val.startswith('未满额') or val.startswith('部分完成'):
-                is_bad = True
-            elif '未complete' in val or '未出现' in val or '待完成' in val or '待做' in val:
-                is_bad = True
-            elif ph in ('search', 'pcsearch') and ('/' in val):
-                m = re.search(r'(\d+)\s*/\s*(\d+)', val)
-                if m and int(m.group(1)) < int(m.group(2)):
-                    is_bad = True
-            elif ph in ('visual', 'visualsearch') and ('未完成' in val):
-                is_bad = True
-            elif ph == 'claim' and ('结算中' in val or '待存入' in val):
-                is_bad = True
-
-            if is_bad:
-                bad.append(ph)
+        # 判定逻辑抽到 audit_bad_phases(), 单测可直接构造结果串覆盖每条分支
+        bad = audit_bad_phases(results)
 
         # 降级模式下浏览器会话不可用，过滤掉所有浏览器阶段的回补尝试
         if degraded_mode:

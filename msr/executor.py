@@ -19,6 +19,45 @@ ACTIVATE_MAX_POLLS = 3           # 激活后最多轮询次数 (每次间隔 act
 URL_OPEN_ROUTE = 'new'           # explore/moreactivities 默认走 url_open handler; legacy 仅由阶段10回补显式传入
 
 
+def _log_report_response(name, config, resp, idx):
+    """把 /me/activities 心跳返回体的要点落日志, 供"上报成功但不计分"归因。
+
+    2026-12-02 实测: 同一账号 03:19 与 16:23 两批各 6 次心跳, 前者当天 0 分、
+    后者 +30 分钟, 但旧日志只有 `act=xxxxxxx`, 事后无法区分"服务端按已关闭窗口
+    丢弃"与"收下但不计数"。这里把 attributes 里的 progress/complete 打出来;
+    没有 attributes 就打响应片段, 保证下次能直接定性而不是靠猜。
+    """
+    try:
+        act = {}
+        if isinstance(resp, dict):
+            act = ((resp.get('response') or {}).get('activity') or {})
+        attrs = act.get('attributes') if isinstance(act, dict) else None
+        if isinstance(attrs, dict) and ('progress' in attrs or 'complete' in attrs):
+            config.log(name, 'report%d 响应: progress=%s/%s complete=%s'
+                       % (idx, attrs.get('progress'), attrs.get('max'), attrs.get('complete')))
+            return
+        raw = json.dumps(resp, ensure_ascii=False) if isinstance(resp, dict) else str(resp)
+        config.log(name, 'report%d 响应无 attributes, 原文: %s' % (idx, raw[:200]))
+    except Exception as ex:
+        config.log(name, 'report%d 响应解析失败(忽略): %s' % (idx, str(ex)[:60]))
+
+
+def _mark_edge_reported(config, name, pr):
+    """记下"本奖励日已上报过 Edge 心跳", 供同日去重(手动重跑/误触发不重复报 30 分钟)。
+
+    只在服务端真的记上时才调 —— 未计分还写键, 会把阶段10 的回补判成"今天已报"而挡死。
+    日期按账号市场算: SG 号按本地 0 点切日, 一律用美西日期会把次日 02:53 的定时
+    误判成"今天已报"而整轮跳过。
+    """
+    try:
+        from msr.tasks import streaks as _sk
+        rec = config.load_json(config.pfile(name, 'state.json'), {}) or {}
+        rec['edge_last_report_day'] = _sk.reward_day(country=(pr or {}).get('country'))
+        config.save_json(config.pfile(name, 'state.json'), rec)
+    except Exception as ex:
+        config.log(name, 'Edge 去重键写入失败(忽略): %s' % str(ex)[:60])
+
+
 def run_api_phase(name, phase, token, pr, profile_path, config, api, proxy=None):
     """API 阶段执行，支持可选独立代理 proxy。"""
     rg = {'country': pr['country'], 'language': pr['language']}
@@ -120,12 +159,14 @@ def run_api_phase(name, phase, token, pr, profile_path, config, api, proxy=None)
             config.log(name, '本账号在 API 侧未下发 Edge 浏览打卡任务 (flight 为空，如页面有卡片交由主浏览器页面激活后联动补跑)%s' % _note)
             return '未下发Edge任务(跳过)'
 
-        # 防重复: 按**奖励日(美西日期)**去重 —— 同一奖励日内已上报过 Edge 心跳就跳过。
-        # 正常每天一轮(相隔约 24h, 跨越美西 0 点)不会命中; 手动重跑/误触发会命中,
+        # 防重复: 按**该账号的奖励日**去重 —— 同一奖励日内已上报过 Edge 心跳就跳过。
+        # 正常每天一轮(相隔约 24h)不会命中; 手动重跑/误触发会命中,
         # 避免同一天对服务端重复报"30 分钟"(2026-11-11 曾因误跑过一轮)。
+        # 2026-12-02: 日期按账号市场算(streaks.reward_day(country)), 不能一律美西 ——
+        # SG 号按本地 0 点切日, 用美西日期会把次日 02:53 的定时误判成"今天已报"而跳过。
         try:
             from msr.tasks import streaks as _skr
-            _today = _skr.reward_day()
+            _today = _skr.reward_day(country=(pr or {}).get('country'))
             _rec = config.load_json(config.pfile(name, 'state.json'), {}) or {}
             _last_day = _rec.get('edge_last_report_day')
             if _last_day and _today and _last_day == _today:
@@ -141,14 +182,53 @@ def run_api_phase(name, phase, token, pr, profile_path, config, api, proxy=None)
         # 2026-11-11 修复: 19591b4 删 fast_mode 时误删了这两行初始化(use-before-assign, NameError 只在真发心跳时炸)。
         edge_reports = EDGE30M_REPORTS
         interval = int(st_edge.get('mobile', {}).get('edge30m_interval', 305))
+        # 2026-12-02: 补跑时不要无脑再发 6 次 —— 先按 /earn payload 算还缺几分钟,
+        # 只补缺口(服务端每收一次上报 = +5 分钟)。payload 读不到或已满才退回 6 次。
+        # 场景: 首轮 6 次心跳部分生效(如 15/30)时, 再发 6 次 = 一天报 60 分钟, 是风险特征。
+        try:
+            # 先看凭据文件是否在, 不在就不调 fetch_streaks —— 它会 config.pfile() 建目录,
+            # 桩测(假账号名)不该在生产 HOME 下留 profile 目录。
+            from msr import config as _cfg_gap
+            if not os.path.isfile(os.path.join(_cfg_gap.HOME, 'profiles', name, 'cookie.json')):
+                raise RuntimeError('no cookie.json')
+            from msr.tasks import streaks as _stk_gap
+            # promo 侧 progress>0 = 这一天服务端已经开始记账。只有这时才相信 payload 的分钟数:
+            # 换日瞬间 payload 可能还是昨天的值(比如昨天 20/30), 拿它算缺口会少报, 直接丢分。
+            _promo_p = 0
+            try:
+                _promo_p = int(str(flight.get('progress') or '0'))
+            except Exception:
+                _promo_p = 0
+            if _promo_p > 0:
+                _e_gap = (_stk_gap.fetch_streaks(name, proxy=proxy) or {}).get('edge') or {}
+                # 服务端已记满今天(如刚补过一轮): 直接收工, 一次心跳都不再发。
+                # 光看 promo 的 complete 不够 —— 它可能滞后仍在 False, 而 payload 已是 30/30。
+                if _e_gap and _stk_gap.is_done(_e_gap):
+                    config.log(name, 'Edge 服务端已记满 %s/%s(今日完成), 不再发心跳'
+                               % (_e_gap.get('completed'), _e_gap.get('total')))
+                    _mark_edge_reported(config, name, pr)
+                    return '已完成(服务端 %s/%s)' % (_e_gap.get('completed'), _e_gap.get('total'))
+                _done_gap = int(_e_gap.get('completed') or 0)
+                _need_gap = int(_e_gap.get('total') or 0) - _done_gap
+                if _need_gap > 0:
+                    _r_gap = min(EDGE30M_REPORTS, max(1, -(-_need_gap // 5)))
+                    if _r_gap < edge_reports:
+                        config.log(name, 'Edge 今日已计 %d/%s 分钟, 本次只补 %d 次上报(缺口 %d 分钟)'
+                                   % (_done_gap, _e_gap.get('total'), _r_gap, _need_gap))
+                        edge_reports = _r_gap
+        except Exception as ex_gap:
+            config.log(name, 'Edge 缺口核算异常(按默认 %d 次上报): %s'
+                       % (EDGE30M_REPORTS, str(ex_gap)[:60]))
         # 2026-11-11: fast_mode 已从整个项目删除 —— 上报间隔只认 settings.edge30m_interval,
         # 任何压缩路径都不再存在(历史事故: 6 次心跳压进 65 秒 = 1 分钟上报"30 分钟")。
         for i in range(edge_reports):
             aid = None
+            rsp = None
             for attempt_no in range(3):
                 r = api.api(name, 'POST', '/me/activities', token, eh,
                             {'amount': 1, 'attributes': {'offerid': flight.get('offerid')},
                              'request_user_info': True, 'type': int(flight.get('report_offer_type', 29))}, proxy=proxy)
+                rsp = r
                 try:
                     aid = r['response']['activity']['id']
                 except (KeyError, TypeError):
@@ -159,6 +239,7 @@ def run_api_phase(name, phase, token, pr, profile_path, config, api, proxy=None)
                            % (i + 1, attempt_no + 1))
                 time.sleep(30)
             config.log(name, 'report%d act=%s 已上报' % (i + 1, (aid or '?')[:8]))
+            _log_report_response(name, config, rsp, i + 1)
             if i < edge_reports - 1:
                 read_wait = min(180, interval // 2)
                 time.sleep(read_wait)
@@ -167,6 +248,7 @@ def run_api_phase(name, phase, token, pr, profile_path, config, api, proxy=None)
                 config.log(name, 'report%d 回读: progress=%s/%s complete=%s'
                            % (i + 1, st.get('progress'), st.get('max'), st.get('complete')))
                 if str(st.get('complete')).lower() == 'true':
+                    _mark_edge_reported(config, name, pr)
                     return '完成(%d次)' % (i + 1)
                 time.sleep(max(0, interval - read_wait))
         time.sleep(600)
@@ -194,13 +276,12 @@ def run_api_phase(name, phase, token, pr, profile_path, config, api, proxy=None)
                                      '(可能是读取失败, 不代表账号没下发该任务)')
             except Exception as ex:
                 config.log(name, '[归因诊断] payload 读取失败(忽略): %s' % str(ex)[:60])
-        try:
-            from msr.tasks import streaks as _skr2
-            _rec2 = config.load_json(config.pfile(name, 'state.json'), {}) or {}
-            _rec2['edge_last_report_day'] = _skr2.reward_day()
-            config.save_json(config.pfile(name, 'state.json'), _rec2)
-        except Exception:
-            pass
+        # 去重键只在**服务端真的记上了**才写: 未计分还写键, 会把阶段10 的回补直接挡死
+        # (回补同一奖励日会被判"已上报过"而跳过) —— 那等于给失败盖成功章。
+        if _api_ok:
+            _mark_edge_reported(config, name, pr)
+        else:
+            config.log(name, 'Edge 本次未计分, 不写去重键(允许阶段10 回补)')
         if _api_ok:
             return 'Edge完成(%d次, API progress=%s/%s complete=True), 余额=%s' % (
                 edge_reports, st.get('progress'), st.get('max'), bal)
